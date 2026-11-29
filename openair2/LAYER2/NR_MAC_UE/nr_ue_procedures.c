@@ -2443,65 +2443,59 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
   }
 
   const int num_dl_harq = get_nrofHARQ_ProcessesForPDSCH(&mac->sc_info);
-  int res_ind = -1;
+  // TS 38.213 9.2.3: the PUCCH resource is the one the PUCCH resource indicator of the LAST DCI format selects, among
+  // the DCI formats whose PDSCH-to-HARQ_feedback timing indicates this slot; every one of them still contributes its
+  // HARQ-ACK bits. A gNB may change the indicator between them, e.g. when the codebook outgrows PUCCH resource set 0
+  // (OCUDU 26.10 does). The last DCI is the one with the highest cumulative DAI.
+  const NR_UE_DL_HARQ_STATUS_t *last_dci = NULL;
 
   /* look for dl acknowledgment which should be done on current uplink slot */
   for (int code_word = 0; code_word < number_of_code_word; code_word++) {
     for (int dl_harq_pid = 0; dl_harq_pid < num_dl_harq; dl_harq_pid++) {
       NR_UE_DL_HARQ_STATUS_t *current_harq = &mac->dl_harq_info[dl_harq_pid][code_word];
-      if (current_harq->active) {
-        LOG_D(PHY, "HARQ pid %d is active for %d.%d\n",
-              dl_harq_pid, current_harq->ul_frame, current_harq->ul_slot);
-        /* check if current tx slot should transmit downlink acknowlegment */
-        if (current_harq->ul_frame == frame && current_harq->ul_slot == slot) {
-          if (res_ind != -1 && res_ind != current_harq->pucch_resource_indicator)
-            LOG_E(NR_MAC,
-                  "Value of pucch_resource_indicator %d not matching with what set before %d (Possibly due to a false DCI) \n",
-                  current_harq->pucch_resource_indicator,
-                  res_ind);
-          else {
-            if (!current_harq->ack_received)
-              LOG_E(NR_MAC, "DLSCH ACK/NACK reporting initiated for harq pid %d before DLSCH decoding completed\n", dl_harq_pid);
+      if (!current_harq->active)
+        continue;
+      LOG_D(PHY, "HARQ pid %d is active for %d.%d\n", dl_harq_pid, current_harq->ul_frame, current_harq->ul_slot);
+      /* check if current tx slot should transmit downlink acknowlegment */
+      if (current_harq->ul_frame != frame || current_harq->ul_slot != slot)
+        continue;
 
-            if (get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dl_harq_pid)) {
-              LOG_W(NR_MAC, "skipping DLSCH ACK/NACK reporting for harq pid %d\n", dl_harq_pid);
-              current_harq->active = false;
-              current_harq->ack_received = false;
-              continue;
-            }
+      if (!current_harq->ack_received)
+        LOG_E(NR_MAC, "DLSCH ACK/NACK reporting initiated for harq pid %d before DLSCH decoding completed\n", dl_harq_pid);
 
-            if (current_harq->dai_cumul == 0) {
-              LOG_E(NR_MAC,"PUCCH Downlink DAI is invalid\n");
-              return false;
-            } else if (current_harq->dai_cumul > dai_max) {
-              dai_max = current_harq->dai_cumul;
-            }
-
-            number_harq_feedback++;
-            int dai_index = current_harq->dai_cumul - 1;
-            if (current_harq->ack_received) {
-              ack_data[code_word][dai_index] = current_harq->ack;
-              current_harq->active = false;
-              current_harq->ack_received = false;
-            } else {
-              ack_data[code_word][dai_index] = 0;
-            }
-            dai[code_word][dai_index] = (dai_index % 4) + 1; // value between 1 and 4
-            int temp_ind = current_harq->pucch_resource_indicator;
-            AssertFatal(res_ind == -1 || res_ind == temp_ind,
-                        "Current resource index %d does not match with previous resource index %d\n",
-                        temp_ind,
-                        res_ind);
-            res_ind = temp_ind;
-            pucch->harq_ack_pucch_res_ind = temp_ind;
-            pucch->n_CCE = current_harq->n_CCE;
-            pucch->N_CCE = current_harq->N_CCE;
-            if (current_harq->pucch_resource_common)
-              pucch_common = true;
-            LOG_D(NR_MAC,"%4d.%2d Sent %d ack on harq pid %d\n", frame, slot, current_harq->ack, dl_harq_pid);
-          }
-        }
+      if (get_FeedbackDisabled(mac->sc_info.downlinkHARQ_FeedbackDisabled_r17, dl_harq_pid)) {
+        LOG_W(NR_MAC, "skipping DLSCH ACK/NACK reporting for harq pid %d\n", dl_harq_pid);
+        current_harq->active = false;
+        current_harq->ack_received = false;
+        continue;
       }
+
+      if (current_harq->dai_cumul == 0) {
+        LOG_E(NR_MAC, "PUCCH Downlink DAI is invalid\n");
+        return false;
+      } else if (current_harq->dai_cumul > dai_max) {
+        dai_max = current_harq->dai_cumul;
+      }
+
+      number_harq_feedback++;
+      int dai_index = current_harq->dai_cumul - 1;
+      if (current_harq->ack_received) {
+        ack_data[code_word][dai_index] = current_harq->ack;
+        current_harq->active = false;
+        current_harq->ack_received = false;
+      } else {
+        ack_data[code_word][dai_index] = 0;
+      }
+      dai[code_word][dai_index] = (dai_index % 4) + 1; // value between 1 and 4
+      if (last_dci == NULL || current_harq->dai_cumul > last_dci->dai_cumul) {
+        if (last_dci != NULL && last_dci->pucch_resource_indicator != current_harq->pucch_resource_indicator)
+          LOG_D(NR_MAC, "%4d.%2d PUCCH resource indicator %d of an earlier DCI replaced by %d\n", frame, slot,
+                last_dci->pucch_resource_indicator, current_harq->pucch_resource_indicator);
+        last_dci = current_harq;
+      }
+      if (current_harq->pucch_resource_common)
+        pucch_common = true;
+      LOG_D(NR_MAC, "%4d.%2d Sent %d ack on harq pid %d\n", frame, slot, current_harq->ack, dl_harq_pid);
     }
   }
 
@@ -2513,6 +2507,11 @@ bool get_downlink_ack(NR_UE_MAC_INST_t *mac, frame_t frame, int slot, PUCCH_sche
     LOG_E(MAC,"PUCCH number of ack bits exceeds payload size\n");
     return false;
   }
+  // The PUCCH resource indicator and, for an implicit resource in a set of more than 8, the CCEs of the last DCI.
+  const int res_ind = last_dci->pucch_resource_indicator;
+  pucch->harq_ack_pucch_res_ind = res_ind;
+  pucch->n_CCE = last_dci->n_CCE;
+  pucch->N_CCE = last_dci->N_CCE;
 
   for (int code_word = 0; code_word < number_of_code_word; code_word++) {
     for (uint32_t i = 0; i < dai_max ; i++ ) {
